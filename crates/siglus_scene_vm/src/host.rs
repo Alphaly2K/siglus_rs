@@ -696,6 +696,11 @@ impl SiglusHost {
         &self.vm.ctx.images
     }
 
+    /// Enables the optional denser texture for newly generated external text images.
+    pub fn set_dense_text(&mut self, enabled: bool) {
+        self.vm.ctx.images.dense_text = enabled;
+    }
+
     /// Writes the global save if what it keeps has changed since `last`
     /// (see `global_save_fingerprint`); returns the current fingerprint.
     pub fn persist_global_if_changed(&mut self, last: Option<u64>) -> u64 {

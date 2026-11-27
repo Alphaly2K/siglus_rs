@@ -687,8 +687,17 @@ impl FontCache {
         if glyphs.is_empty() || min_w == 0 || min_h == 0 {
             return None;
         }
+        let font = self.resolved_fonts();
         let (img, offset_x, offset_y) =
-            render_positioned_glyphs_rgba(self.resolved_fonts(), glyphs, min_w, min_h, layer)?;
+            render_positioned_glyphs_rgba(font, glyphs, min_w, min_h, layer, None)?;
+        let dense = if images.dense_text && font.is_some() && img.width <= 2048 && img.height <= 2048 {
+            render_positioned_glyphs_rgba(
+                font, glyphs, min_w, min_h, layer,
+                Some((offset_x, offset_y, img.width, img.height)),
+            )
+        } else {
+            None
+        };
         let image = match target {
             Some(id) => {
                 images.replace_image(&id, img).ok()?;
@@ -696,6 +705,9 @@ impl FontCache {
             }
             None => images.insert_image(img),
         };
+        if let Some((dense, _, _)) = dense {
+            images.set_dense_text_image(&image, dense);
+        }
         Some(PositionedTextRender {
             image,
             offset_x,
@@ -1385,6 +1397,7 @@ fn render_positioned_glyphs_rgba(
     min_w: u32,
     min_h: u32,
     layer: Option<TextSpriteLayer>,
+    dense_canvas: Option<(i32, i32, u32, u32)>,
 ) -> Option<(RgbaImage, i32, i32)> {
     if glyphs.is_empty() || min_w == 0 || min_h == 0 {
         return None;
@@ -1395,7 +1408,13 @@ fn render_positioned_glyphs_rgba(
     let mut max_x = min_w as i32;
     let mut max_y = min_h as i32;
 
-    if let Some(font) = font {
+    let density = if dense_canvas.is_some() { 2 } else { 1 };
+    if let Some((x, y, w, h)) = dense_canvas {
+        min_x = x.saturating_mul(density);
+        min_y = y.saturating_mul(density);
+        max_x = min_x.saturating_add((w as i32).saturating_mul(density));
+        max_y = min_y.saturating_add((h as i32).saturating_mul(density));
+    } else if let Some(font) = font {
         for placed in glyphs {
             let size = placed.size.max(1.0);
             let scaled = font.as_scaled(PxScale::from(size));
@@ -1440,19 +1459,27 @@ fn render_positioned_glyphs_rgba(
         for placed in glyphs {
             let size = placed.size.max(1.0);
             let scaled = font.as_scaled(PxScale::from(size));
-            let baseline = scaled.ascent().ceil().max(1.0) as i32;
-            let glyph = rasterize_ab_glyph_oriented(font, placed.ch, size, placed.vertical);
+            let baseline = scaled.ascent().ceil().max(1.0) as i32 * density;
+            let mut physical = *placed;
+            physical.x *= density;
+            physical.y *= density;
+            physical.size = if placed.vertical {
+                size.round() * density as f32
+            } else {
+                size * density as f32
+            };
+            let glyph = rasterize_ab_glyph_oriented(font, placed.ch, size * density as f32, placed.vertical);
             if glyph.width == 0 || glyph.height == 0 {
                 continue;
             }
-            let (origin_x, origin_y) = positioned_glyph_origin(placed, &glyph, baseline);
+            let (origin_x, origin_y) = positioned_glyph_origin(&physical, &glyph, baseline);
             let draw_x = origin_x - min_x;
             let draw_y = origin_y - min_y;
             let style = placed.style;
             // Original sorter layers are shadow(3), fuchi(4), body(5).
             // Preserve that order when rendering either the combined compatibility image or one layer.
             if style.shadow && (layer.is_none() || layer == Some(TextSpriteLayer::Shadow)) {
-                let off = shadow_offset_for_style(size.round().max(1.0) as i32, style);
+                let off = shadow_offset_for_style(size.round().max(1.0) as i32, style) * density;
                 draw_glyph_bitmap_face(
                     &mut rgba,
                     render_w,
@@ -1462,7 +1489,7 @@ fn render_positioned_glyphs_rgba(
                     glyph.width,
                     glyph.height,
                     &glyph.bitmap,
-                    shadow_face_extent(style),
+                    shadow_face_extent(style) * density,
                     (
                         style.shadow_color.0,
                         style.shadow_color.1,
@@ -1472,7 +1499,7 @@ fn render_positioned_glyphs_rgba(
                 );
             }
             if style.fuchi && (layer.is_none() || layer == Some(TextSpriteLayer::Fuchi)) {
-                let off = fuchi_texture_offset();
+                let off = fuchi_texture_offset() * density;
                 draw_glyph_bitmap_face(
                     &mut rgba,
                     render_w,
@@ -1482,7 +1509,7 @@ fn render_positioned_glyphs_rgba(
                     glyph.width,
                     glyph.height,
                     &glyph.bitmap,
-                    fuchi_face_extent(style),
+                    fuchi_face_extent(style) * density,
                     (
                         style.fuchi_color.0,
                         style.fuchi_color.1,
@@ -1501,7 +1528,7 @@ fn render_positioned_glyphs_rgba(
                     glyph.width,
                     glyph.height,
                     &glyph.bitmap,
-                    body_face_extent(style),
+                    body_face_extent(style) * density,
                     (style.color.0, style.color.1, style.color.2, 255),
                 );
             }
@@ -3005,6 +3032,32 @@ mod fallback_tests {
                 let _ = std::fs::remove_dir(directory);
             }
             let _ = std::fs::remove_dir(&self.0);
+        }
+    }
+
+    #[test]
+    fn dense_glyph_layers_preserve_vertical_and_horizontal_sprite_geometry() {
+        let mut cache = FontCache::new();
+        cache.font = Some(FontArc::from(FontRef::try_from_slice(DEFAULT_FONT_BYTES).unwrap()));
+        let mut images = ImageManager::new(PathBuf::new());
+        for vertical in [false, true] {
+            let glyph = PositionedTextGlyph {
+                ch: 'A', x: 0, y: 0, size: 19.0, vertical,
+                style: TextStyle { fuchi: true, ..TextStyle::default() },
+            };
+            for layer in [TextSpriteLayer::Body, TextSpriteLayer::Fuchi, TextSpriteLayer::Shadow] {
+                images.dense_text = false;
+                let logical = cache.render_single_glyph_layer_into(&mut images, None, glyph, layer).unwrap();
+                let image = images.get(&logical.image).unwrap();
+                images.dense_text = true;
+                let render = cache.render_single_glyph_layer_into(
+                    &mut images, Some(logical.image.clone()), glyph, layer,
+                ).unwrap();
+                assert_eq!((render.offset_x, render.offset_y), (logical.offset_x, logical.offset_y));
+                let dense = images.dense_text_image(&render.image).unwrap();
+                assert_eq!((dense.width, dense.height), (image.width * 2, image.height * 2));
+                assert!(dense.rgba.chunks_exact(4).any(|pixel| pixel[3] != 0));
+            }
         }
     }
 

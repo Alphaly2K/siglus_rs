@@ -264,6 +264,7 @@ pub struct ImageManager {
     solid_to_id: HashMap<(u8, u8, u8, u8), WeakImageHandle>,
     images: HashMap<ImageKey, WeakImageHandle>,
     next_id: u32,
+    pub(crate) dense_text: bool,
     /// Recently used G00 albums, kept alive after their last handle drops.
     /// Scripts free and recreate objects with the same image (GameData's
     /// 1080p text overlay, once per line), which decoded the file again
@@ -290,6 +291,7 @@ struct ImageEntry {
     img: Arc<RgbaImage>,
     version: u64,
     original_size: (u32, u32),
+    dense_text: Option<Arc<RgbaImage>>,
 }
 
 #[derive(Debug, Clone)]
@@ -419,6 +421,7 @@ impl ImageManager {
             solid_to_id: HashMap::new(),
             images: HashMap::new(),
             next_id: 0,
+            dense_text: false,
             recent_albums: std::collections::VecDeque::new(),
         }
     }
@@ -871,6 +874,7 @@ impl ImageManager {
                         original_size: (img.width, img.height),
                         img,
                         version: 0,
+                        dense_text: None,
                     })
                     .collect(),
             ),
@@ -907,8 +911,23 @@ impl ImageManager {
         let entry = &mut frames[id.cut];
         entry.original_size = (img.width, img.height);
         entry.img = img;
+        entry.dense_text = None;
         entry.version = entry.version.wrapping_add(1);
         Ok(())
+    }
+
+    pub(crate) fn set_dense_text_image(&mut self, id: &ImageHandle, image: RgbaImage) {
+        id.album.frames.write().expect("image album lock poisoned")[id.cut].dense_text =
+            Some(Arc::new(image));
+    }
+
+    /// Optional physical texture for a glyph with the same logical canvas.
+    pub fn dense_text_image(&self, id: &ImageHandle) -> Option<Arc<RgbaImage>> {
+        let registered = self.images.get(&id.key)?;
+        if registered.album.as_ptr() != Arc::as_ptr(&id.album) {
+            return None;
+        }
+        id.album.frames.read().ok()?.get(id.cut)?.dense_text.clone()
     }
 
     pub fn debug_image_info(&self, id: &ImageHandle) -> Option<DebugImageInfo> {
