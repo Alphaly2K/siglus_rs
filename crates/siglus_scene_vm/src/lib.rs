@@ -16,6 +16,7 @@ macro_rules! env_is_set {
 pub mod app_path;
 pub mod platform_time;
 
+pub mod achievements;
 pub mod assets;
 pub mod audio;
 pub mod emote;
